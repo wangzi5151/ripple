@@ -13,6 +13,7 @@
 import http from 'node:http';
 import path from 'node:path';
 import fsp from 'node:fs/promises';
+import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { createHub } from './hub.js';
 import { createSocketChannel, makeHandshakeResponse, parseHttpHeaders } from './ws.js';
@@ -22,6 +23,15 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 export const ROOT = path.resolve(HERE, '..');
 const SRC_DIR = path.join(ROOT, 'src');
 const PUBLIC_DIR = path.join(ROOT, 'public');
+
+/** 版本号只有一处真相：package.json。改那儿，这里自动跟上。 */
+export const VERSION = (() => {
+  try {
+    return JSON.parse(readFileSync(path.join(ROOT, 'package.json'), 'utf8')).version ?? '0.0.0';
+  } catch {
+    return '0.0.0';
+  }
+})();
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -118,7 +128,7 @@ export function createRippleServer(options = {}) {
       return json(200, {
         ok: true,
         name: 'ripple',
-        version: options.version ?? '0.1.0',
+        version: options.version ?? VERSION,
         uptimeMs: Date.now() - startedAt,
         rooms: hub.stats().rooms,
         peers: hub.stats().peers,

@@ -225,3 +225,199 @@ test('hello 带版本向量时，服务器无需第二次往返即可判断快�
   assert.equal(welcome.msg.t, 'welcome');
   assert.equal(welcome.msg.snapshotRequired, false);
 });
+
+// ---------------------------------------------------------------------------
+// 自动快照：攒够 op 自动上传，服务器据此剪枝；落后客户端靠快照恢复
+// ---------------------------------------------------------------------------
+
+test('自动快照：攒够阈值后引擎自动上传，服务器剪掉被覆盖的历史', async () => {
+  const hub = createHub({ limits: { maxOpsPerRoom: 50 } });
+  const network = createFakeNetwork({ random: mulberry32(2) });
+  network.attach(hub);
+
+  const doc = new Doc({ node: 'writer' });
+  const engine = createSyncEngine({
+    doc,
+    room: 'snap-room',
+    transportFactory: network.client('writer'),
+    storage: memoryStorage(),
+    random: () => 0,
+    snapshotEveryOps: 5,
+    snapshotMinIntervalMs: 0,
+  });
+  engine.start();
+  await waitFor(() => engine.status === STATUS.ONLINE, { label: '首连上线' });
+
+  for (let i = 0; i < 6; i += 1) {
+    const op = doc.mint(OP.SET, { e: 'board', p: `f${i}`, v: i });
+    await engine.pushOps([op]);
+  }
+  await waitFor(() => hub.roomInfo('snap-room')?.hasSnapshot === true,
+    { label: '自动快照抵达服务器' });
+  assert.ok(engine.stats.snapshots >= 1, 'stats 要记下快照次数');
+  await engine.stop();
+});
+
+test('自动快照有节流：间隔内不重复上传', async () => {
+  const hub = createHub();
+  const network = createFakeNetwork({ random: mulberry32(3) });
+  network.attach(hub);
+
+  const doc = new Doc({ node: 'writer' });
+  const engine = createSyncEngine({
+    doc,
+    room: 'throttle-room',
+    transportFactory: network.client('writer'),
+    storage: memoryStorage(),
+    random: () => 0,
+    snapshotEveryOps: 1,
+    snapshotMinIntervalMs: 600_000,
+  });
+  engine.start();
+  await waitFor(() => engine.status === STATUS.ONLINE, { label: '首连上线' });
+
+  for (let i = 0; i < 5; i += 1) {
+    const op = doc.mint(OP.SET, { e: 'board', p: `f${i}`, v: i });
+    await engine.pushOps([op]);
+  }
+  await engine.uploadSnapshot({ force: false });
+  assert.equal(engine.stats.snapshots, 1, '第一次触发后，间隔没到就不再传');
+
+  assert.equal(await engine.uploadSnapshot({ force: true }), true, 'force 忽略节流');
+  assert.equal(engine.stats.snapshots, 2);
+  await engine.stop();
+});
+
+test('快照恢复：历史被裁剪的房间，新客户端凭快照收敛到同一状态', async () => {
+  const hub = createHub({ limits: { maxOpsPerRoom: 6 } });
+  const network = createFakeNetwork({ random: mulberry32(4) });
+  network.attach(hub);
+
+  const doc = new Doc({ node: 'writer' });
+  const writer = createSyncEngine({
+    doc,
+    room: 'recover-room',
+    transportFactory: network.client('writer'),
+    storage: memoryStorage(),
+    random: () => 0,
+    snapshotEveryOps: 4,
+    snapshotMinIntervalMs: 0,
+  });
+  writer.start();
+  await waitFor(() => writer.status === STATUS.ONLINE, { label: '写者上线' });
+  for (let i = 0; i < 8; i += 1) {
+    const op = doc.mint(OP.SET, { e: 'board', p: `f${i}`, v: i });
+    await writer.pushOps([op]);
+  }
+  await waitFor(() => hub.roomInfo('recover-room')?.hasSnapshot === true,
+    { label: '写者已上传快照' });
+  await writer.stop();
+
+  // 新客户端从零开始：它的 have 落在地平线之下，必须靠快照
+  const late = createSyncEngine({
+    doc: new Doc({ node: 'late' }),
+    room: 'recover-room',
+    transportFactory: network.client('late'),
+    storage: memoryStorage(),
+    random: () => 0,
+    snapshotEveryOps: 0,
+  });
+  late.start();
+  await waitFor(() => late.doc.field('board', 'f7') === 7, { label: '新客户端靠快照恢复' });
+  assert.equal(late.doc.stateHash(), doc.stateHash(), '状态必须和写者一致');
+  await late.stop();
+});
+
+test('E2E 快照：服务器只见密文，有密钥的客户端能恢复', async () => {
+  const { randomKey } = await import('../src/js/sync/crypto.js');
+  const key = await randomKey();
+
+  const hub = createHub();
+  const network = createFakeNetwork({ random: mulberry32(5) });
+  network.attach(hub);
+
+  const doc = new Doc({ node: 'writer' });
+  const writer = createSyncEngine({
+    doc,
+    room: 'secret-room',
+    key,
+    transportFactory: network.client('writer'),
+    storage: memoryStorage(),
+    random: () => 0,
+    snapshotEveryOps: 3,
+    snapshotMinIntervalMs: 0,
+  });
+  writer.start();
+  await waitFor(() => writer.status === STATUS.ONLINE, { label: '写者上线' });
+  for (let i = 0; i < 5; i += 1) {
+    const op = doc.mint(OP.SET, { e: 'board', p: `secret${i}`, v: '不可外传' });
+    await writer.pushOps([op]);
+  }
+  await waitFor(() => hub.roomInfo('secret-room')?.hasSnapshot === true,
+    { label: '密文快照抵达服务器' });
+
+  const raw = JSON.stringify(hub.exportRoom('secret-room').snapshot ?? {});
+  assert.equal(raw.includes('不可外传'), false, '中继不能看到明文内容');
+  assert.equal((hub.exportRoom('secret-room').snapshot ?? {}).enc, 1);
+  await writer.stop();
+
+  const late = createSyncEngine({
+    doc: new Doc({ node: 'late' }),
+    room: 'secret-room',
+    key,
+    transportFactory: network.client('late'),
+    storage: memoryStorage(),
+    random: () => 0,
+    snapshotEveryOps: 0,
+  });
+  late.start();
+  await waitFor(() => late.doc.field('board', 'secret4') === '不可外传',
+    { label: '有密钥的客户端解密快照恢复' });
+  await late.stop();
+});
+
+test('history_pruned：服务器推快照时引擎合并它并广播事件', async () => {
+  const hub = createHub({ limits: { maxOpsPerRoom: 6 } });
+  const network = createFakeNetwork({ random: mulberry32(6) });
+  network.attach(hub);
+
+  // 写者攒历史 + 上传快照，让服务器剪掉老 op
+  const doc = new Doc({ node: 'writer' });
+  const writer = createSyncEngine({
+    doc,
+    room: 'prune-room',
+    transportFactory: network.client('writer'),
+    storage: memoryStorage(),
+    random: () => 0,
+    snapshotEveryOps: 3,
+    snapshotMinIntervalMs: 0,
+  });
+  writer.start();
+  await waitFor(() => writer.status === STATUS.ONLINE, { label: '写者上线' });
+  for (let i = 0; i < 8; i += 1) {
+    const op = doc.mint(OP.SET, { e: 'board', p: `f${i}`, v: i });
+    await writer.pushOps([op]);
+  }
+  await waitFor(() => hub.roomInfo('prune-room')?.hasSnapshot === true,
+    { label: '写者已上传快照' });
+  await writer.stop();
+
+  // 落后客户端：have 在地平线之下，服务器要求快照恢复
+  const events = [];
+  const engine = createSyncEngine({
+    doc: new Doc({ node: 'late' }),
+    room: 'prune-room',
+    transportFactory: network.client('late'),
+    storage: memoryStorage(),
+    random: () => 0,
+    snapshotEveryOps: 0,
+  });
+  engine.on((event) => events.push(event));
+  engine.start();
+  await waitFor(() => events.some((event) => event.type === 'snapshot'),
+    { label: '快照事件广播' });
+  const snapEvent = events.find((event) => event.type === 'snapshot');
+  assert.equal(snapEvent.reason, 'history_pruned');
+  await waitFor(() => engine.doc.field('board', 'f7') === 7, { label: '快照合并生效' });
+  await engine.stop();
+});

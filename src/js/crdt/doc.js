@@ -441,7 +441,10 @@ export class Doc {
       const ent = this.mutateEntity(aliveStamp ?? created, id, {
         kind,
         parent,
-        alive: Boolean(alive),
+        // aliveStamp 为 null 说明这份快照里该实体的存活状态从没被动过
+        // （只是被写过字段）—— 不补 alive patch，否则合并出来的副本
+        // 会比源头多一个 aliveStamp，stateHash 也就不一致了。
+        ...(aliveStamp ? { alive: Boolean(alive) } : {}),
       });
       if (compareStamp(created, ent.created) < 0) ent.created = created;
       for (const [path, value, stamp] of fields) this.mutateField(stamp, id, path, value);

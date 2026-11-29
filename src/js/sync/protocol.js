@@ -90,6 +90,10 @@ export function opsMessage(ops, { done = true, encrypted = false } = {}) {
   return { t: MSG.OPS, ops, done, enc: encrypted || undefined };
 }
 
+export function snapshotMessage(snapshot, reason = null) {
+  return { t: MSG.SNAPSHOT, snapshot, reason: reason ?? undefined };
+}
+
 export function errorMessage(code, message) {
   return { t: MSG.ERROR, code, msg: message };
 }

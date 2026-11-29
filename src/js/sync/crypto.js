@@ -138,6 +138,49 @@ export async function decryptOps(key, wireOps) {
   return out;
 }
 
+/**
+ * 加密整个快照：`v`/`version` 保持明文（中继要靠 version 推进地平线、剪历史，
+ * 这两个字段和 op 信封的 i/n/q/h 一样属于"必须给中继看的元数据"），
+ * 其余内容（entities/sets/texts/clock/node）全部进密文。
+ */
+export async function encryptSnapshot(key, snapshot) {
+  if (!key) return snapshot;
+  const cryptoKey = await importKey(key);
+  const impl = await webcrypto();
+  const iv = new Uint8Array(IV_BYTES);
+  impl.getRandomValues(iv);
+  const { v, version, ...payload } = snapshot;
+  const cipher = await impl.subtle.encrypt(
+    { name: 'AES-GCM', iv }, cryptoKey, utf8Bytes(JSON.stringify(payload)));
+  return {
+    v,
+    version,
+    enc: 1,
+    iv: bytesToBase64Url(iv),
+    d: bytesToBase64Url(new Uint8Array(cipher)),
+  };
+}
+
+/** 解密快照信封；明文快照（enc≠1）原样返回。 */
+export async function decryptSnapshot(key, wire) {
+  if (!wire || wire.enc !== 1) return wire;
+  const cryptoKey = await importKey(key);
+  const impl = await webcrypto();
+  try {
+    const plain = await impl.subtle.decrypt(
+      { name: 'AES-GCM', iv: base64UrlToBytes(wire.iv) },
+      cryptoKey,
+      base64UrlToBytes(wire.d),
+    );
+    return { v: wire.v, version: wire.version, ...JSON.parse(utf8String(plain)) };
+  } catch (cause) {
+    const error = new Error('无法解密快照：密钥不匹配或数据被截断');
+    error.code = 'decrypt_failed';
+    error.cause = cause;
+    throw error;
+  }
+}
+
 /** URL 片段里的密钥：`#k=<key>` 或 `#room=xxx&k=<key>` */
 export function parseFragment(hash, defaults = {}) {
   const text = String(hash ?? '').replace(/^#/, '');

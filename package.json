@@ -1,6 +1,6 @@
 {
   "name": "ripple",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "description": "离线优先的协作看板：自带 CRDT 引擎、同步协议与零依赖 WebSocket 服务器，手机端 PWA",

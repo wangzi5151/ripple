@@ -10,8 +10,8 @@
  */
 
 import { Doc } from '../crdt/doc.js';
-import { MSG, decodeMessage, encodeMessage, hello, syncRequest, opsMessage, validateEnvelope } from './protocol.js';
-import { encryptOps, decryptOps } from './crypto.js';
+import { MSG, decodeMessage, encodeMessage, hello, syncRequest, opsMessage, snapshotMessage, validateEnvelope } from './protocol.js';
+import { encryptOps, decryptOps, encryptSnapshot, decryptSnapshot } from './crypto.js';
 import { createSaver, pickStorage } from './storage.js';
 
 export const STATUS = {
@@ -31,6 +31,10 @@ export function createSyncEngine(options = {}) {
   const transportFactory = options.transportFactory ?? webSocketTransportFactory;
   const maxBackoffMs = options.maxBackoffMs ?? 30_000;
   const baseBackoffMs = options.baseBackoffMs ?? 800;
+  // 自动快照：自上次上传又攒了这么多 op 才再传一次（0 = 关闭自动快照）
+  const snapshotEveryOps = options.snapshotEveryOps ?? 200;
+  // 两次快照之间至少隔这么久 —— 别每次同步收敛都传一遍大状态
+  const snapshotMinIntervalMs = options.snapshotMinIntervalMs ?? 60_000;
 
   let doc = options.doc ?? new Doc({ node: options.clientId ?? randomClientId() });
   let room = options.room ?? 'ripple';
@@ -43,7 +47,9 @@ export function createSyncEngine(options = {}) {
   let reconnectTimer = null;
   let stopped = true;
   let lastError = null;
-  let stats = { sent: 0, received: 0, applied: 0, handshakes: 0, failures: 0, lastSyncAt: null, bytes: 0 };
+  let lastSnapshotOps = 0;          // 上次上传快照时的 op 总数
+  let lastSnapshotAt = 0;           // 上次上传快照的时刻
+  let stats = { sent: 0, received: 0, applied: 0, handshakes: 0, failures: 0, lastSyncAt: null, bytes: 0, snapshots: 0 };
   const listeners = new Set();
 
   const saver = createSaver(storage, { delayMs: options.saveDelayMs ?? 400, onError: (error) => emit({ type: 'error', error, scope: 'storage' }) });
@@ -126,8 +132,14 @@ export function createSyncEngine(options = {}) {
         peers = message.peers ?? [];
         emit({ type: 'peers', peers });
         if (message.snapshotRequired && message.snapshot) {
-          doc.mergeSnapshot(message.snapshot);
-          emit({ type: 'snapshot', snapshot: message.snapshot });
+          // E2E 房间里服务器存的是密文快照：解密失败不能挂掉同步，降级为报错
+          try {
+            const snapshot = await decryptSnapshot(key, message.snapshot);
+            doc.mergeSnapshot(snapshot);
+            emit({ type: 'snapshot', snapshot, reason: 'history_pruned' });
+          } catch (error) {
+            emit({ type: 'error', error, scope: 'crypto' });
+          }
         }
         setStatus(STATUS.SYNCING);
         // 双向 delta 握手：先报「我有什么」，再让对方补我缺的
@@ -178,6 +190,7 @@ export function createSyncEngine(options = {}) {
           remoteVersion = doc.version();
           stats.lastSyncAt = new Date(now()).toISOString();
           setStatus(STATUS.ONLINE);
+          maybeSnapshot();
         }
         break;
       }
@@ -186,6 +199,18 @@ export function createSyncEngine(options = {}) {
         emit({ type: 'peers', peers });
         setStatus(status, 'presence');
         break;
+      case MSG.SNAPSHOT: {
+        // 服务器主动推的快照（history_pruned：历史被裁剪，拿状态补上）
+        try {
+          const snapshot = await decryptSnapshot(key, message.snapshot);
+          doc.mergeSnapshot(snapshot);
+          emit({ type: 'snapshot', snapshot, reason: message.reason ?? null });
+          persist();
+        } catch (error) {
+          emit({ type: 'error', error, scope: 'crypto' });
+        }
+        break;
+      }
       case MSG.ERROR:
         lastError = message;
         stats.failures += 1;
@@ -255,6 +280,33 @@ export function createSyncEngine(options = {}) {
     }, delay);
   }
 
+  /**
+   * 上传一份完整快照给中继。中继把它当不透明资料保存，并按它的 version
+   * 推进地平线、裁剪被覆盖的 op —— 新设备从增量日志恢复不了时就靠它。
+   *
+   * E2E 房间的快照整体加密（只留 v/version 明文给中继做剪枝）。
+   */
+  async function uploadSnapshot({ force = false } = {}) {
+    if (!transport) return false;
+    const every = snapshotEveryOps;
+    const grown = doc.opCount - lastSnapshotOps;
+    const due = force || (every > 0 && grown >= every
+      && now() - lastSnapshotAt >= snapshotMinIntervalMs);
+    if (!due) return false;
+    const wire = await encryptSnapshot(key, doc.snapshot());
+    send(snapshotMessage(wire));
+    lastSnapshotOps = doc.opCount;
+    lastSnapshotAt = now();
+    stats.snapshots += 1;
+    return true;
+  }
+
+  /** 同步收敛后调一下：攒够了就顺手传一份快照（失败不打扰同步）。 */
+  function maybeSnapshot() {
+    if (snapshotEveryOps <= 0 || !transport) return;
+    void uploadSnapshot().catch((error) => emit({ type: 'error', error, scope: 'snapshot' }));
+  }
+
   function close() {
     if (transport) {
       transport.close();
@@ -315,7 +367,7 @@ export function createSyncEngine(options = {}) {
       persist();
       if (ops.length === 0) return Promise.resolve();
       if (status === STATUS.ONLINE || status === STATUS.SYNCING) {
-        return sendOps(ops, { done: true });
+        return sendOps(ops, { done: true }).then(() => maybeSnapshot());
       }
       emit({ type: 'queued', ops, pending: pendingCount() });
       return Promise.resolve();
@@ -330,6 +382,11 @@ export function createSyncEngine(options = {}) {
       }
       if (!transport) open();
       return false;
+    },
+
+    /** 手动上传一份完整快照（force：忽略节流阈值）。返回是否真的发了。 */
+    uploadSnapshot(options = {}) {
+      return uploadSnapshot(options);
     },
 
     /** 切换房间密钥（导入别人的分享链接时用）。 */
